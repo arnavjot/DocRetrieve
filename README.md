@@ -145,8 +145,8 @@ Follow-up questions work because the conversation history is sent with each quer
 **1. Clone the repository**
 
 ```bash
-git clone https://github.com/arnavjot/document-retrieval-system.git
-cd document-retrieval-system
+git clone https://github.com/arnavjot/DocRetrieve.git
+cd DocRetrieve
 ```
 
 **2. Install**
@@ -352,7 +352,7 @@ Scope, so the numbers aren't over-read: the corpus is ten pre-split, single-topi
 ## Project Structure
 
 ```
-document-retrieval-system/
+DocRetrieve/
 ├── backend/
 │   ├── agents/
 │   │   ├── rag_agent.py           # Core RAG pipeline (retrieval + generation)
