@@ -26,7 +26,7 @@ from services.document_processor import DocumentProcessor
 from services.vectorstore import VectorStoreService
 from services.embeddings import rate_limit_wait_remaining
 
-app = FastAPI(title="Document Retrieval System", version="1.0.0")
+app = FastAPI(title="DocRetrieve", version="1.0.0")
 
 # CORS middleware
 app.add_middleware(
@@ -151,7 +151,7 @@ def log_security_incident(query: str, flags: List[str], pii_found: bool):
 
 @app.get("/")
 async def root():
-    return {"message": "Document Retrieval System API", "status": "running"}
+    return {"message": "DocRetrieve API", "status": "running"}
 
 def _index_upload(partial: Path, resolved: Path, safe_name: str) -> int:
     """Chunk and index a staged upload, reporting progress; returns the chunk count.

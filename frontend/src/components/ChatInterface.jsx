@@ -66,7 +66,7 @@ function ChatInterface({ documents, onGoToDocuments }) {
   };
 
   const exportChat = () => {
-    const lines = ['# Document Retrieval System — Chat Export', '', `_Exported on ${new Date().toLocaleString()}_`, ''];
+    const lines = ['# DocRetrieve — Chat Export', '', `_Exported on ${new Date().toLocaleString()}_`, ''];
     messages.forEach(m => {
       lines.push(`**${m.role === 'user' ? 'You' : 'Assistant'}:**`, '', m.content, '');
       if (m.sources?.length) {

@@ -1,8 +1,8 @@
-# Document Retrieval System
+# DocRetrieve
 
 Ask questions about your PDFs and get answers that cite the exact page they came from. This project combines a **Retrieval-Augmented Generation (RAG)** pipeline built on Google Gemini, LangChain and Chroma with a FastAPI backend, a React dashboard, and a security layer that screens every query and response for PII, prompt injection and leaked secrets.
 
-![Document Retrieval System](preview.png)
+![DocRetrieve](preview.png)
 
 ---
 
@@ -27,7 +27,7 @@ Ask questions about your PDFs and get answers that cite the exact page they came
 
 ## Overview
 
-Reading through long PDFs to find one answer is slow. Document Retrieval System indexes your documents once and lets you query them in plain English. Every answer is grounded in retrieved passages and shows the document name and page number, so you can verify it yourself.
+Reading through long PDFs to find one answer is slow. DocRetrieve indexes your documents once and lets you query them in plain English. Every answer is grounded in retrieved passages and shows the document name and page number, so you can verify it yourself.
 
 **How a question gets answered:**
 

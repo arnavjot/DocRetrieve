@@ -59,7 +59,7 @@ function App() {
       <header className="bar">
         <div className="logo">
           <span className="logo-mark"><FileSearch size={18} /></span>
-          <span>Document Retrieval</span>
+          <span>DocRetrieve</span>
         </div>
         <nav className="tabs" aria-label="Sections">
           {tabs.map(tab => (
