@@ -154,3 +154,7 @@ button { font: inherit; color: inherit; }
 .flag.inj { background: var(--red-soft); color: var(--red); }
 @media (max-width: 860px) { .er { grid-template-columns: minmax(0, 1fr) auto; } .er .t, .er .pii, .er.h .t, .er.h .pii { display: none; } }
 .ans-text .math-block { display: block; margin: 8px 0; overflow-x: auto; } .ans-text .katex { font-size: 1.05em; }
+
+/* Scroll areas keep scrolling (wheel, trackpad, keys) but hide the scrollbar. */
+.content, .thread { scrollbar-width: none; -ms-overflow-style: none; }
+.content::-webkit-scrollbar, .thread::-webkit-scrollbar { display: none; }
