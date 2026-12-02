@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, FileText, FileSearch, MessageSquare, Zap, Download, Trash2, Upload, Plus, CheckCircle, AlertCircle, X } from 'lucide-react';
+import { Send, Loader2, FileText, FileSearch, MessageSquare, Zap, Download, Trash2, Upload, Plus, CheckCircle, AlertCircle, X, Bot } from 'lucide-react';
 import MessageBubble from './MessageBubble';
 import UploadProgress from './UploadProgress';
 import api from '../services/api';
@@ -12,6 +12,8 @@ function ChatInterface({ documents, onGoToDocuments }) {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [noDocWarning, setNoDocWarning] = useState(false);
+  // Agent mode: a ReAct agent that can run several searches before answering.
+  const [agentMode, setAgentMode] = useState(false);
   const messagesEndRef = useRef(null);
 
   const scrollToBottom = () => {
@@ -40,7 +42,7 @@ function ChatInterface({ documents, onGoToDocuments }) {
     setLoading(true);
 
     try {
-      const data = await api('/api/query', {
+      const data = await api(agentMode ? '/api/agent/query' : '/api/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question, conversation_history: messages })
@@ -50,7 +52,8 @@ function ChatInterface({ documents, onGoToDocuments }) {
         role: 'assistant',
         content: data.answer,
         sources: data.sources,
-        warnings: data.security_warnings
+        warnings: data.security_warnings,
+        steps: data.steps
       };
 
       setMessages(prev => [...prev, assistantMessage]);
@@ -134,7 +137,7 @@ function ChatInterface({ documents, onGoToDocuments }) {
           <div className="thread" aria-live="polite">
             {messages.map((message, index) => <MessageBubble key={index} message={message} />)}
             {loading && (
-              <div className="thinking"><Loader2 size={16} className="spin" /> Thinking…</div>
+              <div className="thinking"><Loader2 size={16} className="spin" /> {agentMode ? 'Agent is searching…' : 'Thinking…'}</div>
             )}
             <div ref={messagesEndRef} />
           </div>
@@ -148,6 +151,12 @@ function ChatInterface({ documents, onGoToDocuments }) {
             <button type="button" className="icon-btn" onClick={() => setUploadStatus(null)} aria-label="Dismiss"><X size={14} /></button>
           </div>
         )}
+
+        <label className="agent-toggle" title="The agent can search several documents and read pages before it answers. Slower, better at multi-part questions.">
+          <input type="checkbox" checked={agentMode} onChange={(e) => setAgentMode(e.target.checked)} disabled={loading} />
+          <span className="switch" aria-hidden="true" />
+          <Bot size={14} /> Agent mode
+        </label>
 
         <form onSubmit={handleSubmit} className="composer">
           <button

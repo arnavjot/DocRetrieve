@@ -73,18 +73,38 @@ function renderAnswer(text) {
 
 function MessageBubble({ message }) {
   const [showSources, setShowSources] = useState(false);
+  const [showSteps, setShowSteps] = useState(false);
 
   if (message.role === 'user') {
     return <div className="q">{message.content}</div>;
   }
 
   const sources = message.sources || [];
+  const steps = message.steps || [];
   return (
     <div className={`ans ${message.error ? 'error' : ''}`}>
       {message.warnings && message.warnings.length > 0 && (
         <span className="warn-pill">{message.warnings.join(' · ')}</span>
       )}
       <div className="ans-text">{renderAnswer(message.content)}</div>
+      {steps.length > 0 && (
+        <div className="steps">
+          <button className="src-toggle" onClick={() => setShowSteps(!showSteps)} aria-expanded={showSteps}>
+            {showSteps ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            How I found this · {steps.length} step{steps.length !== 1 ? 's' : ''}
+          </button>
+          {showSteps && (
+            <ol className="step-list">
+              {steps.map((step, idx) => (
+                <li key={idx}>
+                  <code>{step.tool}</code>{step.input && step.input !== '{}' && <span className="step-input">{step.input}</span>}
+                  {step.summary && <small>{step.summary}</small>}
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      )}
       {sources.length > 0 && (
         <>
           <div className="ans-meta">

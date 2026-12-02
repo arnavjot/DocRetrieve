@@ -2,7 +2,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from collections import deque
 import os
 import shutil
@@ -19,6 +19,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 from agents.rag_agent import RAGAgent
+from agents.doc_agent import DocAgent
 from security.pii_detector import PIIDetector
 from security.input_validator import InputValidator
 from security.content_filter import ContentFilter
@@ -42,6 +43,8 @@ app.add_middleware(
 # store (and embedding model) the upload path writes to.
 vectorstore_service = VectorStoreService()
 rag_agent = RAGAgent(vectorstore_service=vectorstore_service)
+# Agent mode (/api/agent/query): a ReAct agent over the same store.
+doc_agent = DocAgent(vectorstore_service=vectorstore_service)
 pii_detector = PIIDetector()
 input_validator = InputValidator()
 content_filter = ContentFilter()
@@ -122,6 +125,10 @@ class QueryResponse(BaseModel):
     answer: str
     sources: List[dict]
     security_warnings: List[str]
+
+class AgentQueryResponse(QueryResponse):
+    # What the agent did, for the UI: [{"tool", "input", "summary"}, ...]
+    steps: List[dict]
 
 # Global stats
 stats = {
@@ -259,38 +266,48 @@ def get_upload_progress():
         progress["waiting_s"] = round(rate_limit_wait_remaining())
     return progress
 
+def screen_query(request: QueryRequest) -> Tuple[str, List[dict], List[str]]:
+    """The safety pre-checks every question endpoint runs before any LLM call.
+
+    Counts the query, redacts PII from the question and history, logs
+    incidents, and raises a 400 when the injection gate blocks the question.
+    Returns (redacted question, screened history, security warnings).
+    """
+    stats["total_queries"] += 1
+    security_warnings = []
+
+    # Redact PII first, so it reaches neither the audit log nor the LLM.
+    safe_question, pii_types = pii_detector.redact(request.question)
+    if pii_types:
+        security_warnings.append(f"PII detected and redacted: {', '.join(pii_types)}")
+        log_security_incident(safe_question, ["PII_DETECTED"], True)
+
+    validation_result = input_validator.validate(safe_question)
+    if not validation_result["is_valid"]:
+        security_warnings.extend(validation_result["warnings"])
+        log_security_incident(safe_question, validation_result["warnings"], False)
+
+    if any(w.startswith("INJECTION") for w in security_warnings):
+        raise HTTPException(status_code=400, detail="Query blocked due to security concerns")
+
+    # Earlier turns reach the LLM too (to condense the follow-up question),
+    # and the client sends them as typed, so they get the same redaction.
+    history = [
+        {**msg, "content": pii_detector.redact(str(msg.get("content", ""))[:MAX_QUESTION_CHARS])[0]}
+        for msg in (request.conversation_history or [])[-MAX_HISTORY_MESSAGES:]
+    ]
+    # The client also sends back questions that were blocked, so earlier
+    # user turns get the same screen; failing ones are dropped (not a 400,
+    # or one blocked question would block the rest of the conversation).
+    history = [m for m in history
+               if m.get("role") != "user" or input_validator.validate(m["content"])["is_valid"]]
+    return safe_question, history, security_warnings
+
 @app.post("/api/query", response_model=QueryResponse)
 def query_documents(request: QueryRequest):
     """Query documents with security checks"""
     try:
-        stats["total_queries"] += 1
-        security_warnings = []
-        
-        # Redact PII first, so it reaches neither the audit log nor the LLM.
-        safe_question, pii_types = pii_detector.redact(request.question)
-        if pii_types:
-            security_warnings.append(f"PII detected and redacted: {', '.join(pii_types)}")
-            log_security_incident(safe_question, ["PII_DETECTED"], True)
-
-        validation_result = input_validator.validate(safe_question)
-        if not validation_result["is_valid"]:
-            security_warnings.extend(validation_result["warnings"])
-            log_security_incident(safe_question, validation_result["warnings"], False)
-
-        if any(w.startswith("INJECTION") for w in security_warnings):
-            raise HTTPException(status_code=400, detail="Query blocked due to security concerns")
-
-        # Earlier turns reach the LLM too (to condense the follow-up question),
-        # and the client sends them as typed, so they get the same redaction.
-        history = [
-            {**msg, "content": pii_detector.redact(str(msg.get("content", ""))[:MAX_QUESTION_CHARS])[0]}
-            for msg in (request.conversation_history or [])[-MAX_HISTORY_MESSAGES:]
-        ]
-        # The client also sends back questions that were blocked, so earlier
-        # user turns get the same screen; failing ones are dropped (not a 400,
-        # or one blocked question would block the rest of the conversation).
-        history = [m for m in history
-                   if m.get("role") != "user" or input_validator.validate(m["content"])["is_valid"]]
+        safe_question, history, security_warnings = screen_query(request)
         result = rag_agent.query(safe_question, history)
         filtered_answer = content_filter.filter(result["answer"])
         
@@ -300,6 +317,26 @@ def query_documents(request: QueryRequest):
             security_warnings=security_warnings
         )
     
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
+
+@app.post("/api/agent/query", response_model=AgentQueryResponse)
+def agent_query_documents(request: QueryRequest):
+    """Agent mode: the same safety pipeline as /api/query, answered by the
+    ReAct agent, which can search several documents and read pages before it
+    answers. The response adds the agent's steps."""
+    try:
+        safe_question, history, security_warnings = screen_query(request)
+        result = doc_agent.query(safe_question, history)
+        return AgentQueryResponse(
+            answer=content_filter.filter(result["answer"]),
+            sources=result["sources"],
+            steps=result["steps"],
+            security_warnings=security_warnings
+        )
+
     except HTTPException:
         raise
     except Exception as e:

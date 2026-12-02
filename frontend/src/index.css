@@ -158,3 +158,20 @@ button { font: inherit; color: inherit; }
 /* Scroll areas keep scrolling (wheel, trackpad, keys) but hide the scrollbar. */
 .content, .thread { scrollbar-width: none; -ms-overflow-style: none; }
 .content::-webkit-scrollbar, .thread::-webkit-scrollbar { display: none; }
+
+/* Agent mode */
+.agent-toggle { align-self: flex-end; display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer; user-select: none; }
+.agent-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.agent-toggle .switch { width: 30px; height: 18px; border-radius: 99px; background: var(--line); position: relative; transition: background .15s; }
+.agent-toggle .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--paper); transition: transform .15s; }
+.agent-toggle input:checked + .switch { background: var(--teal); }
+.agent-toggle input:checked + .switch::after { transform: translateX(12px); }
+.agent-toggle input:checked ~ svg { color: var(--teal); }
+.agent-toggle input:focus-visible + .switch { outline: 2px solid var(--teal); outline-offset: 2px; }
+.agent-toggle input:disabled + .switch { opacity: .5; }
+.steps { display: grid; gap: 8px; }
+.step-list { margin: 0; padding-left: 1.4em; display: grid; gap: 6px; font-size: 13px; }
+.step-list code { font-size: 12px; font-weight: 700; background: var(--tint); border-radius: 6px; padding: 1px 6px; }
+.step-list .step-input { margin-left: 6px; color: var(--muted); overflow-wrap: anywhere; }
+.step-list small { display: block; color: var(--muted); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { .agent-toggle .switch, .agent-toggle .switch::after { transition: none; } }
