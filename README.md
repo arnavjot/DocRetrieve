@@ -19,6 +19,7 @@ Ask questions about your PDFs and get answers that cite the exact page they came
 - [Configuration](#configuration)
 - [API Reference](#api-reference)
 - [Security](#security)
+- [Agent Mode](#agent-mode)
 - [Testing](#testing)
 - [Project Structure](#project-structure)
 - [Troubleshooting](#troubleshooting)
@@ -52,6 +53,7 @@ Follow-up questions work because the conversation history is sent with each quer
 - **Source Attribution** — Every answer links back to the source document and page number
 - **Conversation Memory** — Multi-turn conversations with maintained chat history
 - **Chat Export** — Download any conversation, with its sources, as a Markdown file
+- **Agent Mode** — A ReAct agent that plans, calls document tools several times and checks its evidence, for questions one retrieval can't answer ([details](#agent-mode))
 - **Gemini or Local Embeddings** — Gemini embeddings by default, or an offline sentence-transformers model with `EMBEDDING_MODEL=local`. Each model keeps its own index, rebuilt from your PDFs at startup, so switching models never mixes their vectors
 
 ### Security
@@ -228,6 +230,7 @@ All configuration is managed via environment variables. Copy `.env.example` to `
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/query` | Submit a question (with security checks) |
+| `POST` | `/api/agent/query` | Same request and safety checks, answered by the agent; the response adds `steps` |
 | `GET` | `/api/stats` | Get system statistics (docs, queries, incidents) |
 | `GET` | `/api/health` | Health check endpoint |
 
@@ -325,6 +328,61 @@ All security incidents are appended to `backend/data/logs/security_log.jsonl`, o
 
 ---
 
+## Agent Mode
+
+The RAG chain retrieves once and answers. That works when one passage holds the answer, but some questions need facts from two places ("How many more days of PTO than weeks of parental leave?"), and a single similarity search may bring back only one of them. Agent mode (`backend/agents/doc_agent.py`) answers with a loop instead. Turn it on with the **Agent mode** switch in the chat; each answer then shows a collapsible **How I found this** list of the steps it took.
+
+It is a LangChain 0.1 ReAct agent (`create_react_agent` + `AgentExecutor`) on the same Gemini chat model as the RAG chain (`gemini-flash-lite-latest`, temperature 0.1).
+
+**Tools.** Each takes a JSON Action Input, because the 0.1 ReAct parser hands a tool one string; a small adapter turns it into a typed call.
+
+| Tool | Input | Returns |
+|---|---|---|
+| `list_documents` | `{}` | The names of the indexed documents |
+| `search_docs` | `{"query": ..., "filename": optional}` | Up to 4 passages, each labelled `[file, page N]`, optionally from one document only |
+| `read_page` | `{"filename": ..., "page": N}` | Every chunk of that page, joined in reading order |
+
+**Plan → act → check.**
+1. **Plan:** the prompt tells the model to decide in its first Thought which documents and searches it needs.
+2. **Act:** it calls tools and reads each Observation, at most 6 steps or 60 seconds. Output that isn't in the ReAct format is sent back with a format hint instead of crashing the run.
+3. **Check:** after the loop, plain Python decides what is returned, with no extra LLM call:
+   - The sources are only chunks the tools returned in this run, never ones the model claims.
+   - An answer with no evidence behind it becomes "I couldn't find this in the documents."
+   - A run that hits its limit says so instead of returning a half answer.
+
+**Memory.** The recent conversation goes into the prompt as chat history; within a run, the agent's own Thought/Action/Observation steps are its working memory.
+
+**Safety.** `POST /api/agent/query` runs the same pipeline as `/api/query` through one shared helper (`screen_query`): PII redaction of the question and history, the injection gate (400 when blocked), history filtering, then the output content filter on the answer. The ReAct prompt keeps the instruction hierarchy: system rules first, and the history, the question and every tool Observation are untrusted data.
+
+### Agent Evaluation
+
+```bash
+cd backend && python -m eval.run_agent_eval            # needs GEMINI_API_KEY; pauses 15s between questions
+cd backend && python -m eval.run_agent_eval --dry-run  # offline: builds the library and runs each tool once
+```
+
+It splits the eval corpus into three documents (`policies.pdf`, `benefits.pdf`, `processes.pdf`, one passage per page) in a temporary Chroma index with local embeddings, then asks 8 questions that each need two facts from two pages and 2 the documents can't answer. Both the RAG chain and the agent answer every question. An answer counts as correct when it contains every required fact; a refusal counts when it says the information isn't there. The run exits non-zero if the agent scores below 70%.
+
+**Latest run (2026-12-05, `gemini-flash-lite-latest`, local MiniLM embeddings):**
+
+| System | Multi-step correct | Correct refusals | Avg tool calls | Avg steps | Avg latency |
+|---|---|---|---|---|---|
+| RAG chain | 7/8 | 2/2 | 1 retrieval | n/a | 2.0s |
+| Agent | 6/8 | 2/2 | 2.6 | 3.1 | 8.0s |
+
+0 rate-limit retries; PASS (agent 80%, threshold 70%).
+
+The agent did not beat the RAG chain here, for these reasons:
+- **The corpus is easy for one retrieval.** It is ten short, single-topic pages, so the RAG chain's top 4 chunks usually already hold both facts. That is the case the agent is meant to improve on, and it rarely happens in a corpus this small.
+- **One loss was an error, not a wrong answer.** On the enrollment-versus-review-cycle question, Gemini returned an empty response (`finish_reason: 10`), which `langchain-google-genai` 0.0.6 raises as an exception, and the agent returned an error message.
+- **Both missed the PTO-minus-parental-leave question.** The agent searched both topics in one combined query, twice, and then said the documents didn't contain the answer.
+- **The agent is about 4× slower:** 8.0s against 2.0s, because each step is a separate model call.
+- **Format errors were common but recovered.** The model often broke the ReAct format, and the format hint brought it back each time.
+
+Scope: a tiny fictional handbook scored by regex. It shows whether extra tool calls help on two-fact questions, not general answer quality.
+
+---
+
 ## Testing
 
 ```bash
@@ -332,7 +390,7 @@ make test
 # or: cd backend && venv/bin/python -m pytest
 ```
 
-This runs all tests under `backend/tests/`, the same command CI runs.
+This runs all 73 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store.
 
 ### Retrieval & Grounding Evaluation
 
@@ -365,6 +423,7 @@ DocRetrieve/
 ├── backend/
 │   ├── agents/
 │   │   ├── rag_agent.py           # Core RAG pipeline (retrieval + generation)
+│   │   ├── doc_agent.py           # Agent mode: ReAct agent, document tools, check step
 │   │   └── prompt_templates.py    # System and user prompt templates
 │   ├── services/
 │   │   ├── document_processor.py  # PDF parsing and text chunking
