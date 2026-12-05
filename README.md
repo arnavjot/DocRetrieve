@@ -332,7 +332,7 @@ All security incidents are appended to `backend/data/logs/security_log.jsonl`, o
 
 The RAG chain retrieves once and answers. That works when one passage holds the answer, but some questions need facts from two places ("How many more days of PTO than weeks of parental leave?"), and a single similarity search may bring back only one of them. Agent mode (`backend/agents/doc_agent.py`) answers with a loop instead. Turn it on with the **Agent mode** switch in the chat; each answer then shows a collapsible **How I found this** list of the steps it took.
 
-It is a LangChain 0.1 ReAct agent (`create_react_agent` + `AgentExecutor`) on the same Gemini chat model as the RAG chain (`gemini-flash-lite-latest`, temperature 0.1).
+It is a LangChain 0.1 ReAct agent run by `AgentExecutor`, on the same Gemini chat model as the RAG chain (`gemini-flash-lite-latest`, temperature 0.1). The agent is the same pipeline `create_react_agent` builds (scratchpad → prompt → model → ReAct parser) with one step added after the model, so every Gemini reply reaches the parser as text (see Act below).
 
 **Tools.** Each takes a JSON Action Input, because the 0.1 ReAct parser hands a tool one string; a small adapter turns it into a typed call.
 
@@ -344,7 +344,7 @@ It is a LangChain 0.1 ReAct agent (`create_react_agent` + `AgentExecutor`) on th
 
 **Plan → act → check.**
 1. **Plan:** the prompt tells the model to decide in its first Thought which documents and searches it needs.
-2. **Act:** it calls tools and reads each Observation, at most 6 steps or 60 seconds. Output that isn't in the ReAct format is sent back with a format hint instead of crashing the run.
+2. **Act:** it calls tools and reads each Observation, at most 6 steps or 60 seconds. Tools show the model whole chunks (up to the chunker's 1,000 characters) and whole pages, so a fact late in a chunk is never cut off. Output that isn't in the ReAct format is sent back with a format hint instead of crashing the run. Two Gemini quirks are handled the same way: a reply split into several parts is joined back into one text, and a reply with no usable content (`finish_reason: 10`) is retried once, then treated as a format error.
 3. **Check:** after the loop, plain Python decides what is returned, with no extra LLM call:
    - The sources are only chunks the tools returned in this run, never ones the model claims.
    - An answer with no evidence behind it becomes "I couldn't find this in the documents."
@@ -367,17 +367,19 @@ It splits the eval corpus into three documents (`policies.pdf`, `benefits.pdf`, 
 
 | System | Multi-step correct | Correct refusals | Avg tool calls | Avg steps | Avg latency |
 |---|---|---|---|---|---|
-| RAG chain | 7/8 | 2/2 | 1 retrieval | n/a | 2.0s |
-| Agent | 6/8 | 2/2 | 2.6 | 3.1 | 8.0s |
+| RAG chain | 7/8 | 2/2 | 1 retrieval | n/a | 2.8s |
+| Agent | 8/8 | 1/2 | 3.3 | 3.6 | 17.8s |
 
-0 rate-limit retries; PASS (agent 80%, threshold 70%).
+0 rate-limit retries; PASS (agent 90%, threshold 70%).
 
-The agent did not beat the RAG chain here, for these reasons:
-- **The corpus is easy for one retrieval.** It is ten short, single-topic pages, so the RAG chain's top 4 chunks usually already hold both facts. That is the case the agent is meant to improve on, and it rarely happens in a corpus this small.
-- **One loss was an error, not a wrong answer.** On the enrollment-versus-review-cycle question, Gemini returned an empty response (`finish_reason: 10`), which `langchain-google-genai` 0.0.6 raises as an exception, and the agent returned an error message.
-- **Both missed the PTO-minus-parental-leave question.** The agent searched both topics in one combined query, twice, and then said the documents didn't contain the answer.
-- **The agent is about 4× slower:** 8.0s against 2.0s, because each step is a separate model call.
-- **Format errors were common but recovered.** The model often broke the ReAct format, and the format hint brought it back each time.
+What the numbers show:
+- **The agent answered every multi-step question.** The RAG chain's one miss was the PTO-minus-parental-leave question: it retrieved both facts but replied that the documents state them separately and don't give the difference. The agent searched for each fact and answered "4 more days".
+- **The agent's miss was a refusal it didn't finish.** Asked about the 401(k) match, which isn't in the handbook, it kept trying new searches ("401(k)", "retirement", "match") until it reached its 6-step limit. The check step then returned the "I stopped before finishing" answer rather than an unsupported one, but it counts as a failed refusal.
+- **The agent is about 6× slower:** 17.8s against 2.8s, because each of its ~3.6 steps is a separate model call.
+- **No run crashed.** Format errors and one Gemini reply with no usable content (`finish_reason: 10`) happened during the run. Each was recovered: the format hint for the first, a retry for the second.
+- **The corpus is easy for one retrieval:** ten short single-topic pages, so the RAG chain's top 4 chunks usually hold both facts already. The gap should be larger on long documents, where one search more often misses one of the facts.
+
+An earlier run the same day, before agent observations showed whole chunks and before split or empty Gemini replies were handled, scored the agent 6/8 and 2/2. The table above is the current code.
 
 Scope: a tiny fictional handbook scored by regex. It shows whether extra tool calls help on two-fact questions, not general answer quality.
 
@@ -390,7 +392,7 @@ make test
 # or: cd backend && venv/bin/python -m pytest
 ```
 
-This runs all 73 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store.
+This runs all 77 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store.
 
 ### Retrieval & Grounding Evaluation
 

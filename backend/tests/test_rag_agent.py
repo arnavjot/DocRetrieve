@@ -43,3 +43,14 @@ def test_quota_errors_get_a_friendly_answer(rag_agent):
             raise error
         rag_agent.chain = limited
         assert "rate limit" in rag_agent.query("q")["answer"]
+
+
+def test_an_answer_split_into_parts_comes_back_as_one_text(rag_agent):
+    """Gemini sometimes splits a reply into parts, which langchain-google-genai
+    returns as a list; the answer must still be one string."""
+    rag_agent.chain = lambda inputs: {
+        "answer": [{"type": "text", "text": "You have 48 hours to report it, "},
+                   {"type": "text", "text": "and 30 days to submit the receipt."}],
+        "source_documents": [],
+    }
+    assert rag_agent.query("q")["answer"] == "You have 48 hours to report it, and 30 days to submit the receipt."

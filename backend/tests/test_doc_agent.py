@@ -246,3 +246,69 @@ def test_rag_endpoint_is_unchanged(api, monkeypatch):
     r = client.post("/api/query", json={"question": "How many PTO days?"})
     assert r.json() == {"answer": "rag", "sources": [], "security_warnings": []}
     assert stub.calls == []
+
+
+# Gemini replies the ReAct parser can't read as-is ----------------------------
+
+from google.generativeai.types.generation_types import StopCandidateException  # noqa: E402
+from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
+
+
+class GeminiLikeChat(BaseChatModel):
+    """Plays the chat model's odd replies: a list of text parts (what
+    langchain-google-genai returns when Gemini splits a reply), or an
+    exception (what the SDK raises when a reply has no usable content)."""
+    replies: List[Any]
+    calls: int = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = self.replies[self.calls]
+        self.calls += 1
+        if isinstance(reply, Exception):
+            raise reply
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=reply))])
+
+    @property
+    def _llm_type(self) -> str:
+        return "gemini-like-fake"
+
+
+def parts(*texts):
+    return [{"type": "text", "text": t} for t in texts]
+
+
+def test_reply_split_into_parts_is_joined_not_a_crash():
+    llm = GeminiLikeChat(replies=[
+        parts("Thought: PTO is in policies.pdf.\nAction: search_docs\n",
+              'Action Input: {"query": "paid vacation", "filename": "policies.pdf"}'),
+        parts("Thought: I have it.\nFinal Answer: ", "20 days of paid vacation."),
+    ])
+    result = DocAgent(FakeStore(LIBRARY), llm=llm).query("How many vacation days?")
+    assert result["answer"] == "20 days of paid vacation."
+    assert [s["tool"] for s in result["steps"]] == ["search_docs"]
+    assert ("policies.pdf", 1) in {(s["source"], s["page"]) for s in result["sources"]}
+
+
+def test_empty_reply_is_a_format_error_and_the_run_recovers():
+    result, llm = run([
+        "",  # Gemini returned nothing
+        act("search_docs", '{"query": "paid vacation"}'),
+        "Final Answer: 20 days.",
+    ])
+    assert result["answer"] == "20 days."
+    assert result["steps"][0]["tool"] == "format error"
+    assert PARSE_ERROR_HINT in llm.prompts[1]
+
+
+def test_reply_with_no_usable_content_is_retried_once():
+    llm = GeminiLikeChat(replies=[
+        StopCandidateException("finish_reason: 10"),
+        'Thought: search.\nAction: search_docs\nAction Input: {"query": "paid vacation"}',
+        "Final Answer: 20 days.",
+    ])
+    result = DocAgent(FakeStore(LIBRARY), llm=llm).query("How many vacation days?")
+    assert result["answer"] == "20 days."
+    assert [s["tool"] for s in result["steps"]] == ["search_docs"]  # the retry cost no extra step
+    assert llm.calls == 3

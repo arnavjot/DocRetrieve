@@ -35,6 +35,22 @@ logger = logging.getLogger(__name__)
 # in 1-2s. Answering from retrieved context doesn't need the larger model.
 CHAT_MODEL = "gemini-flash-lite-latest"
 
+
+def message_text(content) -> str:
+    """A model reply's content as one string.
+
+    When Gemini splits a reply into several parts, langchain-google-genai 0.0.6
+    returns them as a list of {"type": "text", "text": ...} dicts instead of a
+    string, and LangChain 0.1 passes that list on as the answer. Joining the
+    parts keeps the reply; a plain string is returned unchanged.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part if isinstance(part, str) else str(part.get("text") or "")
+                       for part in content if isinstance(part, (str, dict)))
+    return "" if content is None else str(content)
+
 class RAGAgent:
     def __init__(self, vectorstore_service: Optional[VectorStoreService] = None):
         self.llm = ChatGoogleGenerativeAI(  # type: ignore[call-arg]
@@ -79,7 +95,7 @@ class RAGAgent:
                 }
                 for doc in result.get("source_documents", [])
             ]
-            return {"answer": result["answer"], "sources": sources}
+            return {"answer": message_text(result["answer"]), "sources": sources}
         
         except TooManyRequests as e:
             # Google's message names the quota that ran out (per minute or per day).

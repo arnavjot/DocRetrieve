@@ -23,14 +23,19 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google.api_core.exceptions import TooManyRequests
-from langchain.agents import AgentExecutor, create_react_agent
+from google.generativeai.types.generation_types import StopCandidateException
+from langchain.agents import AgentExecutor
+from langchain.agents.format_scratchpad import format_log_to_str
+from langchain.agents.output_parsers import ReActSingleInputOutputParser
 from langchain.prompts import PromptTemplate
 from langchain.schema import Document
 from langchain.tools import Tool
+from langchain.tools.render import render_text_description
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda, RunnablePassthrough
 
 # Importing rag_agent also applies its retry patch to langchain-google-genai,
 # so quota errors fail fast here too instead of retrying ten times.
-from agents.rag_agent import CHAT_MODEL
+from agents.rag_agent import CHAT_MODEL, message_text
 from agents.prompt_templates import AGENT_PROMPT_TEMPLATE, DOCUMENT_TEMPLATE
 from services.vectorstore import VectorStoreService
 
@@ -39,8 +44,8 @@ logger = logging.getLogger(__name__)
 MAX_ITERATIONS = 6
 MAX_EXECUTION_SECONDS = 60
 SEARCH_K = 4
-CHUNK_CHARS = 600       # per chunk in a search_docs Observation
-PAGE_CHARS = 2000       # per read_page Observation
+CHUNK_CHARS = 1000      # per chunk in a search_docs Observation: whole chunks (document_processor.MAX_CHUNK_CHARS)
+PAGE_CHARS = 5000       # per read_page Observation: a whole page of chunks
 
 NOT_FOUND = "I couldn't find this in the documents."
 STOPPED = ("I stopped before finishing: the agent reached its limit of "
@@ -192,6 +197,40 @@ def _summary(tool: str, observation: str) -> str:
     return _trim(observation.splitlines()[0] if observation else "", 120)
 
 
+def _reply_text(reply: Any) -> str:
+    """The model's reply as one string for the ReAct parser.
+
+    When Gemini splits a reply into several parts, langchain-google-genai 0.0.6
+    returns them as a list of {"type": "text", "text": ...} dicts, and LangChain
+    0.1 hands that list to the parser, which crashes on it ("expected string or
+    bytes-like object"). Joining the parts keeps the reply. An empty reply
+    becomes "", which the parser reports as a format error, so the loop goes on
+    with PARSE_ERROR_HINT instead of failing.
+    """
+    return message_text(getattr(reply, "content", reply))
+
+
+def _model_step(llm: Any) -> Runnable:
+    """One model call per loop step, always returning text.
+
+    Gemini sometimes ends a reply with no usable content, which the SDK raises
+    as StopCandidateException (seen as finish_reason 10). That call is retried
+    once; if it fails again the step returns "", i.e. a format error, and the
+    loop continues. Rate-limit errors (TooManyRequests) are not caught here.
+    """
+    llm_with_stop = llm.bind(stop=["\nObservation"])
+
+    def call(prompt_value: Any, config: RunnableConfig) -> str:
+        for attempt in (1, 2):
+            try:
+                return _reply_text(llm_with_stop.invoke(prompt_value, config))
+            except StopCandidateException as e:
+                logger.warning(f"Gemini returned no usable reply (attempt {attempt}): {e}")
+        return ""
+
+    return RunnableLambda(call)
+
+
 class DocAgent:
     def __init__(self, vectorstore_service: Optional[Any] = None, llm: Optional[Any] = None):
         if llm is None:
@@ -207,11 +246,27 @@ class DocAgent:
         self.vectorstore_service = vectorstore_service or VectorStoreService()
         self.prompt = PromptTemplate.from_template(AGENT_PROMPT_TEMPLATE)
 
+    def _build_agent(self, tools: List[Tool]) -> Runnable:
+        """The same pipeline as LangChain 0.1.0's create_react_agent
+        (scratchpad -> prompt -> model -> ReAct parser), with _model_step in
+        place of the bare model call so every reply reaches the parser as text."""
+        prompt = self.prompt.partial(
+            tools=render_text_description(list(tools)),
+            tool_names=", ".join(t.name for t in tools),
+        )
+        return (
+            RunnablePassthrough.assign(
+                agent_scratchpad=lambda x: format_log_to_str(x["intermediate_steps"]))
+            | prompt
+            | _model_step(self.llm)
+            | ReActSingleInputOutputParser()
+        )
+
     def _executor(self, tools: List[Tool]) -> AgentExecutor:
         # Built per run: the tools hold this run's evidence, so concurrent
         # requests never share it.
         return AgentExecutor(
-            agent=create_react_agent(self.llm, tools, self.prompt),  # type: ignore[arg-type]
+            agent=self._build_agent(tools),  # type: ignore[arg-type]
             tools=tools,
             max_iterations=MAX_ITERATIONS,
             max_execution_time=MAX_EXECUTION_SECONDS,
