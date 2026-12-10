@@ -219,6 +219,51 @@ def test_embedding_model_is_chosen_once_from_config(monkeypatch):
     assert load_embeddings() == ("local-model", LOCAL_MODEL)  # explicit choice wins
 
 
+def test_local_embedding_model_setting_is_respected(monkeypatch):
+    """LOCAL_EMBEDDING_MODEL picks the local model (default MiniLM), e5 gets its
+    query/passage prefixes, and chunking stays on MiniLM whichever model indexes."""
+    import langchain_community.embeddings as lce
+    import services.embeddings as emb
+
+    class FakeLocal:
+        def __init__(self, model_name, **kw): self.model_name = model_name
+        def embed_query(self, text): return [self.model_name, text]
+        def embed_documents(self, texts): return [[self.model_name, t] for t in texts]
+    monkeypatch.setattr(lce, "HuggingFaceEmbeddings", FakeLocal)
+    monkeypatch.setattr(emb, "_chunking_model", None)
+    monkeypatch.setenv("EMBEDDING_MODEL", "local")
+
+    monkeypatch.delenv("LOCAL_EMBEDDING_MODEL", raising=False)
+    default, name = emb.load_embeddings()
+    assert name == emb.LOCAL_MODEL and default.model_name == emb.LOCAL_MODEL
+    assert emb.chunking_embeddings(default) is default  # MiniLM chunks with itself
+
+    monkeypatch.setenv("LOCAL_EMBEDDING_MODEL", "thenlper/gte-small")
+    gte, name = emb.load_embeddings()
+    assert name == "thenlper/gte-small" and gte.model_name == "thenlper/gte-small"
+    assert gte.embed_query("q") == ["thenlper/gte-small", "q"]  # no prefix
+    # The chunker still compares sentences with MiniLM.
+    assert emb.chunking_embeddings(gte).embed_documents(["s"]) == [[emb.LOCAL_MODEL, "s"]]
+
+    monkeypatch.setenv("LOCAL_EMBEDDING_MODEL", "intfloat/e5-small-v2")
+    e5, name = emb.load_embeddings()
+    assert name == "intfloat/e5-small-v2"
+    assert e5.embed_query("q") == ["intfloat/e5-small-v2", "query: q"]
+    assert e5.embed_documents(["p"]) == [["intfloat/e5-small-v2", "passage: p"]]
+    assert emb.chunking_embeddings(e5).embed_documents(["s"]) == [[emb.LOCAL_MODEL, "s"]]
+
+
+def test_cosine_cutoff_follows_the_local_model(monkeypatch):
+    """Each local model has its own cosine cutoff; the reranker's doesn't change."""
+    from services import retriever
+    monkeypatch.delenv("RELEVANCE_CUTOFF", raising=False)
+    assert retriever.configured_cutoff("vector", "thenlper/gte-small") == 0.815
+    assert retriever.configured_cutoff("hybrid", "BAAI/bge-small-en-v1.5") == 0.585
+    assert retriever.configured_cutoff("vector", "some/untuned-model") is None
+    assert retriever.configured_cutoff("hybrid_rerank", "thenlper/gte-small") == \
+        retriever.DEFAULT_CUTOFFS["hybrid_rerank"]
+
+
 def test_gemini_embeds_questions_as_queries(monkeypatch):
     import google.generativeai as genai
     from services.embeddings import GeminiEmbeddings

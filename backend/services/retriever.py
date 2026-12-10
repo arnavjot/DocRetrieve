@@ -51,12 +51,21 @@ RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 # at the midpoint of the gap between the lowest-scoring answerable question and
 # the highest-scoring out-of-scope one below it. A wrongly refused answer is a
 # hard failure; an out-of-scope question that passes still meets the prompt's
-# own abstain rule. Cosine cutoffs were tuned on the local MiniLM embeddings
-# only: Gemini's similarities sit on a different scale, so with Gemini
-# embeddings the cosine cutoff is off unless RELEVANCE_CUTOFF sets one. The
+# own abstain rule. The cosine cutoffs (vector, hybrid) are those of the
+# default local model, all-MiniLM-L6-v2. Each embedding model puts its
+# similarities on its own scale, so other local models have their own cosine
+# cutoff, derived the same way (LOCAL_COSINE_CUTOFFS), and a model with none
+# (Gemini) has the cosine cutoff off unless RELEVANCE_CUTOFF sets one. The
 # reranker's score (a logit) doesn't depend on the embedding model.
 DEFAULT_CUTOFFS: Dict[str, Optional[float]] = {"vector": 0.215, "hybrid": 0.215, "hybrid_rerank": -10.27}
 LOCAL_ONLY_CUTOFF_MODES = ("vector", "hybrid")
+# Derived with the same rule from eval/run_eval.py --mode vector --sweep, per
+# model (README, "Choosing the local embedding model").
+LOCAL_COSINE_CUTOFFS: Dict[str, float] = {
+    "BAAI/bge-small-en-v1.5": 0.585,
+    "intfloat/e5-small-v2": 0.805,
+    "thenlper/gte-small": 0.815,
+}
 
 _STOPWORDS = frozenset(
     "a an and are as at be by can do does for from has have how i if in is it its me my "
@@ -226,13 +235,13 @@ def configured_mode() -> str:
 
 def configured_cutoff(mode: str, embedding_model: str) -> Optional[float]:
     """RELEVANCE_CUTOFF if set ("off" disables it), else the mode's default;
-    cosine defaults apply only to the local embedding model they were tuned on."""
+    cosine defaults apply only to the local embedding models they were tuned on."""
     raw = os.getenv("RELEVANCE_CUTOFF")
     if raw:
         return None if raw.strip().lower() in ("off", "none") else float(raw)
     from services.embeddings import LOCAL_MODEL
     if mode in LOCAL_ONLY_CUTOFF_MODES and embedding_model != LOCAL_MODEL:
-        return None
+        return LOCAL_COSINE_CUTOFFS.get(embedding_model)
     return DEFAULT_CUTOFFS.get(mode)
 
 
