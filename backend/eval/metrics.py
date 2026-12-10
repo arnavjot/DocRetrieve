@@ -1,11 +1,12 @@
 """Metric helpers for the RAG retrieval & grounding eval."""
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, Union
 
 from services.document_processor import cosine
 
 _ABSTAIN_MARKERS = [
     "don't have enough information", "do not have enough information",
-    "not enough information", "cannot find", "can't find", "no information",
+    "not enough information", "cannot find", "can't find", "couldn't find", "could not find",
+    "no information",
     "not in the documents", "don't know", "do not know", "unable to answer",
     "no relevant information",
 ]
@@ -52,11 +53,18 @@ def is_abstention(text: str) -> bool:
     return any(m in t for m in _ABSTAIN_MARKERS)
 
 
-def substring_in_contexts(substr: str, contexts: List[str]) -> bool:
-    s = (substr or "").lower()
-    if not s:
+def substring_in_contexts(substr: Union[str, List[str], None], contexts: List[str]) -> bool:
+    """True when the fact (or, for a list, every fact) appears in some context."""
+    facts = substr if isinstance(substr, list) else [substr]
+    if not facts or not all(facts):
         return False
-    return any(s in c.lower() for c in contexts)
+    return all(any(f.lower() in c.lower() for c in contexts) for f in facts)
+
+
+def all_relevant_retrieved(retrieved_ids: List[str], relevant_ids: List[str]) -> bool:
+    """A hit: every relevant passage is among the retrieved ones (for a
+    two-passage question, both must be)."""
+    return bool(relevant_ids) and set(relevant_ids) <= set(retrieved_ids)
 
 
 def answer_faithfulness(answer: str, contexts: List[str], embeddings: Any) -> float:
