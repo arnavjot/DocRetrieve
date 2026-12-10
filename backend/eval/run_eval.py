@@ -65,7 +65,9 @@ def build_index():
     vs = VectorStoreService()
     docs = [Document(page_content=c["text"], metadata={"page": n, "eval_id": c["id"]})
             for n, c in enumerate(CORPUS, 1)]
+    start = time.perf_counter()
     vs.add_documents(docs, SOURCE)
+    vs.indexing_seconds = time.perf_counter() - start  # embed + store; model load excluded
     return vs
 
 
@@ -129,6 +131,8 @@ def run(mode="vector", k=4, threshold=0.7, generate=False, pause=0.0, sweep=Fals
                          "grounded": grounded, "faith": faith, "answer": answer})
 
         result = _report(rows, mode, k, retrieve.cutoff, times, vs.embedding_model)
+        print(f"  indexing time                   : {1000 * vs.indexing_seconds:.1f} ms "
+              f"({len(CORPUS)} passages, embed + store)\n")
         if sweep:
             _sweep(rows)
         return result["hit_rate"] >= threshold and result["grounded"] >= threshold, result
