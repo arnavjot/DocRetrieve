@@ -51,7 +51,6 @@ from eval.metrics import (
     is_abstention,
     substring_in_contexts,
 )
-from services.document_processor import cosine
 
 MODES = ("vector", "hybrid", "hybrid_rerank")
 SOURCE = "handbook.pdf"
@@ -70,27 +69,23 @@ def build_index():
 
 
 class Retrieval:
-    """One mode's retrieval over the eval index: returns (ids, texts, top_score, refused)."""
+    """One mode's retrieval over the eval index, through the app's HybridRetriever.
+    Returns (ids, texts, top_score, refused, seconds)."""
 
     def __init__(self, vs, mode: str, k: int):
-        self.vs, self.mode, self.k = vs, mode, k
-        if mode != "vector":
+        from services.retriever import MODES, HybridRetriever
+        if mode not in MODES:
             raise SystemExit(f"--mode {mode} is not implemented yet")
-        self.retriever = vs.get_retriever(k=k)
-        # The app's vector search ranks by distance and keeps no score; the
-        # eval scores the top passage by cosine similarity for the threshold sweep.
-        self._vectors = dict(zip([c["id"] for c in CORPUS],
-                                 vs.embeddings.embed_documents([c["text"] for c in CORPUS])))
-        self.cutoff = None  # the app has no relevance cutoff in this mode yet
+        self.k = k
+        self.retriever = HybridRetriever(vs.vectorstore, vs.embeddings, mode=mode)
+        self.cutoff = None
 
     def __call__(self, question: str):
         start = time.perf_counter()
-        docs = self.retriever.get_relevant_documents(question)
+        res = self.retriever.search(question, k=self.k)
         elapsed = time.perf_counter() - start
-        ids = [d.metadata["eval_id"] for d in docs]
-        qv = self.vs.embeddings.embed_query(question)
-        top = cosine(qv, self._vectors[ids[0]]) if ids else 0.0
-        return ids, [d.page_content for d in docs], top, False, elapsed
+        return ([d.metadata["eval_id"] for d in res.docs], [d.page_content for d in res.docs],
+                res.best, False, elapsed)
 
 
 def run(mode="vector", k=4, threshold=0.7, generate=False, pause=0.0, sweep=False):

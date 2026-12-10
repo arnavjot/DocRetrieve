@@ -1,6 +1,6 @@
 import os
 import re
-from typing import Callable, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 # Chroma's anonymized telemetry is off unless the environment turns it on.
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
@@ -8,9 +8,10 @@ os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 from langchain_community.vectorstores import Chroma
 from langchain.schema import Document
 from services.embeddings import EMBED_BATCH, load_embeddings
+from services.retriever import HybridRetriever, LangChainRetriever, SearchResult, configured_mode
 
 class VectorStoreService:
-    def __init__(self):
+    def __init__(self, retrieval_mode: Optional[str] = None):
         self.embeddings, self.embedding_model = load_embeddings()
         # One collection per embedding model, e.g. documents-gemini-embedding-001:
         # vectors from different models can't share an index, so switching
@@ -21,6 +22,15 @@ class VectorStoreService:
             embedding_function=self.embeddings,
             collection_name=f"documents-{name}"
         )
+        # RETRIEVAL_MODE is read once, like EMBEDDING_MODEL (services/retriever.py).
+        self.retrieval_mode = retrieval_mode or configured_mode()
+        self.retriever = HybridRetriever(self.vectorstore, self.embeddings, mode=self.retrieval_mode)
+
+    def _changed(self) -> None:
+        """Chunks were added or removed: the BM25 index rebuilds on the next search."""
+        retriever = getattr(self, "retriever", None)
+        if retriever is not None:
+            retriever.invalidate()
     
     def add_documents(self, documents: List[Document], source: str,
                       on_progress: Optional[Callable[[int, int], None]] = None) -> None:
@@ -48,17 +58,19 @@ class VectorStoreService:
         if old_ids:
             self.vectorstore.delete(ids=old_ids)
         self.vectorstore.persist()
+        self._changed()
     
     def indexed_sources(self) -> Set[str]:
         """Names of the documents that have chunks in this model's collection"""
         return {m["source"] for m in self.vectorstore.get(include=["metadatas"])["metadatas"]}
 
+    def search(self, query: str, k: int = 4, filter: Optional[Dict] = None) -> SearchResult:
+        """Top-k chunks in the configured retrieval mode (filter: e.g. {"source": "a.pdf"})"""
+        return self.retriever.search(query, k=k, filter=filter)
+
     def get_retriever(self, k: int = 4):
-        """Get a retriever for querying"""
-        return self.vectorstore.as_retriever(
-            search_type="similarity",
-            search_kwargs={"k": k}
-        )
+        """Get a LangChain retriever for querying, in the configured retrieval mode"""
+        return LangChainRetriever(hybrid=self.retriever, k=k)
     
     def delete_document(self, source: str):
         """Delete a document's chunks"""
@@ -66,3 +78,4 @@ class VectorStoreService:
         if ids:
             self.vectorstore.delete(ids=ids)
             self.vectorstore.persist()
+            self._changed()
