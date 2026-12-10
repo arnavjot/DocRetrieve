@@ -19,6 +19,7 @@ Ask questions about your PDFs and get answers that cite the exact page they came
 - [Configuration](#configuration)
 - [API Reference](#api-reference)
 - [Security](#security)
+- [Retrieval](#retrieval)
 - [Agent Mode](#agent-mode)
 - [Testing](#testing)
 - [Project Structure](#project-structure)
@@ -36,7 +37,7 @@ Reading through long PDFs to find one answer is slow. DocRetrieve indexes your d
 |------|--------------|
 | 1. Ingest | Uploaded PDFs are parsed and split into **semantic chunks**: sentences are embedded and cut where the topic shifts, with a recursive-character splitter as fallback |
 | 2. Index | Chunks are embedded (Gemini embeddings, or an offline sentence-transformers model) and stored in **Chroma** |
-| 3. Retrieve | The question is embedded and the most similar chunks are pulled from the vector store |
+| 3. Retrieve | **Hybrid search**: the 20 most similar chunks (vector search) and the 20 best keyword matches (BM25) are merged, a **cross-encoder reranks** them and keeps the best 4. If even the best one scores below a **relevance cutoff**, the answer is "I couldn't find this in the documents." with no LLM call ([details](#retrieval)) |
 | 4. Generate | **Gemini Flash-Lite** writes an answer using only the retrieved context, with page-level citations |
 
 Follow-up questions work because the conversation history is sent with each query. Conversations can be exported as Markdown from the chat view.
@@ -48,7 +49,7 @@ Follow-up questions work because the conversation history is sent with each quer
 ### Core
 - **PDF Upload & Management** — Upload, list, and delete documents via a clean web UI
 - **Semantic Chunking** — Documents are split at embedding-distance topic shifts rather than fixed-size windows, so each chunk stays on one idea (`services/document_processor.py`)
-- **Semantic Search** — Vector similarity search over document chunks using Chroma
+- **Hybrid Search + Reranking** — Vector search (Chroma) and BM25 keyword search merged by reciprocal rank fusion, then reranked by a cross-encoder, with a relevance cutoff that refuses off-topic questions without calling the LLM ([details](#retrieval))
 - **RAG-Powered Q&A** — Contextual answers from Google Gemini, grounded in your documents
 - **Source Attribution** — Every answer links back to the source document and page number
 - **Conversation Memory** — Multi-turn conversations with maintained chat history
@@ -125,6 +126,7 @@ Follow-up questions work because the conversation history is sent with each quer
 | LLM | Google Gemini Flash-Lite, via the `gemini-flash-lite-latest` alias (`langchain-google-genai`) |
 | Embeddings | Gemini `gemini-embedding-001`, or local `all-MiniLM-L6-v2` (sentence-transformers) |
 | Vector Store | ChromaDB 0.4 |
+| Keyword Search & Reranking | `rank_bm25` (BM25), `cross-encoder/ms-marco-MiniLM-L-6-v2` (sentence-transformers) |
 | LLM Orchestration | LangChain 0.1 |
 | PDF Parsing | PyPDF 4.0 |
 | PII Detection | Microsoft Presidio (spaCy `en_core_web_sm`) |
@@ -209,6 +211,8 @@ All configuration is managed via environment variables. Copy `.env.example` to `
 | `GEMINI_API_KEY` | *(required)* | Your Google Gemini API key |
 | `EMBEDDING_MODEL` | Gemini `models/gemini-embedding-001` if `GEMINI_API_KEY` is set, otherwise `local` | `local` for the offline sentence-transformers model, or a Gemini embedding model name. Read once at startup (the answer-generating model is `CHAT_MODEL` in `rag_agent.py`) |
 | `CHROMA_PERSIST_DIRECTORY` | `./data/vectorstore` | Path to persist the Chroma vector DB (relative to `backend/`) |
+| `RETRIEVAL_MODE` | `hybrid_rerank` | `vector`, `hybrid` or `hybrid_rerank` ([Retrieval](#retrieval)). Read once at startup; `GET /api/health` reports it |
+| `RELEVANCE_CUTOFF` | per mode | Refuse when the best chunk scores below this: a cross-encoder logit in `hybrid_rerank` (default `-10.27`), a cosine similarity otherwise (default `0.215`, local embeddings only). `off` disables it |
 | `ANONYMIZED_TELEMETRY` | `False` | Chroma anonymized telemetry (off unless set to `True`) |
 
 **Choosing the embedding model.** The embedding model is fixed for the life of the process, because vectors from different models can't share an index (Gemini's are 3072-dimensional, the local model's 384). Each model gets its own Chroma collection (`documents-<model>`), and at startup the app reconciles that collection with the PDFs in `backend/data/documents`: files it hasn't indexed yet are embedded, and chunks of files deleted since are dropped. Switching models is therefore just a restart; the first start on a model embeds your existing library once. `GET /api/health` reports which model is active.
@@ -328,6 +332,67 @@ All security incidents are appended to `backend/data/logs/security_log.jsonl`, o
 
 ---
 
+## Retrieval
+
+`backend/services/retriever.py` finds the chunks an answer is built from. Both the RAG chain and the agent's `search_docs` tool use it. `RETRIEVAL_MODE` picks one of three modes:
+
+| Mode | How it ranks | Why |
+|---|---|---|
+| `vector` | Chroma similarity search, top 4 | Matches meaning: finds a passage that shares no words with the question ("If I quit, how far ahead must I tell my boss?" → the resignation-notice passage). The app's original behaviour |
+| `hybrid` | Chroma top 20 + **BM25** keyword top 20, merged by **reciprocal rank fusion** (score = Σ 1/(60 + rank) over the lists a chunk is in) | Matches exact words: embedding models blur codes like `POL-305` or `HR-22`, and BM25 doesn't. RRF merges the lists by rank, so their different score scales don't matter |
+| `hybrid_rerank` (default) | `hybrid`, then a **cross-encoder** (`cross-encoder/ms-marco-MiniLM-L-6-v2`) scores each of the fused top 20 against the question and keeps the best 4 | A cross-encoder reads the question and the chunk together, so it judges relevance directly instead of comparing two separate vectors. Too slow for a whole library, fine for 20 candidates |
+
+**Relevance cutoff.** If the best chunk scores below a cutoff, retrieval returns nothing and the RAG chain answers "I couldn't find this in the documents." **without calling Gemini** (LangChain's `response_if_no_docs_found`). In the agent, `search_docs` returns "No matching passages." In `hybrid_rerank` the cutoff applies to the cross-encoder's score, a logit (default `-10.27`). In the other modes it applies to the best cosine similarity (default `0.215`). The cosine cutoff was tuned on the local MiniLM embeddings, and Gemini's similarities sit on a different scale, so with Gemini embeddings it's off unless `RELEVANCE_CUTOFF` sets one.
+
+**How the cutoffs were chosen.** `python -m eval.run_eval --mode <mode> --sweep` lists, for each candidate cutoff, how many out-of-scope questions it refuses and how many answerable ones it wrongly refuses. Neither score separates the two groups cleanly. A paraphrased answerable question ("How many therapy appointments are covered?") gets a reranker score of −9.60, below an out-of-scope one ("stock ticker", −9.42), and "How many paid sick days do employees get?" (out of scope) scores higher than five answerable questions. Wrongly refusing a question the documents *can* answer is the worse mistake, because an out-of-scope question that gets through still meets the prompt's own rule to abstain. So each cutoff is the highest one that refuses no answerable eval question, set at the midpoint of the gap: between −10.94 and −9.60 for the reranker (≈0.67 margin each side), and between 0.21 and 0.22 for cosine (a 0.005 margin, which is fragile).
+
+**Keeping BM25 in sync.** Chroma stays the single source of truth. The BM25 index lives in memory and is built from the chunks stored in Chroma. Adding or deleting a document marks it stale, and the next search rebuilds it. A count check also catches writes that bypass `VectorStoreService`. A rebuild reads and tokenizes every chunk, so its cost grows with the library (milliseconds for hundreds of chunks, seconds for around 100k). The first query after a change pays it, never the upload.
+
+### Before and after
+
+`python -m eval.run_eval --mode <mode>` on 2026-12-10: 34 questions (the original 12, plus 7 exact-term, 6 paraphrased, 5 two-passage and 4 more out-of-scope), the corpus in a temporary Chroma index, local `all-MiniLM-L6-v2` embeddings, k = 4, each mode with its default cutoff. "Before" is `vector` with no cutoff, which is what the app did until now.
+
+| Mode | hit-rate@4 | hit@1 | MRR | Correct refusals | Wrongly refused | Avg retrieval time |
+|---|---|---|---|---|---|---|
+| Before: `vector`, no cutoff | 27/27 | 18/22 | 0.818 | 0/7 | 0/27 | 10.9 ms |
+| `vector` + cutoff 0.215 | 27/27 | 18/22 | 0.818 | 3/7 | 0/27 | 17.8 ms |
+| `hybrid` + cutoff 0.215 | 25/27 | 17/22 | 0.769 | 3/7 | 0/27 | 19.3 ms |
+| **`hybrid_rerank` + cutoff −10.27** | **27/27** | **21/22** | **0.889** | **3/7** | **0/27** | 568.8 ms |
+
+hit@1 counts the 22 single-passage questions. For a two-passage question the best possible rank is 2, so MRR can't reach 1.0. The `hybrid_rerank` time varies between runs on the same machine: 406.1 ms in an earlier run of the same eval.
+
+What the numbers show:
+- **hit-rate@4 is saturated.** With 18 passages, the top 4 already covers 22% of the corpus, so plain vector search gets 27/27. The gains show up in the stricter rank measures.
+- **BM25 fixes exact terms.** In `hybrid`, all 7 exact-term questions rank their passage first. `vector` had "POL-305" at rank 3 and "HR-22" at rank 2.
+- **Hybrid alone hurts paraphrases.** "If I quit, how far ahead must I tell my boss?" fell out of the top 4, and so did one two-passage question. On a corpus this small the vector top 20 holds every passage, so a chunk that also matches a filler word ("must", "tell") gets a second RRF bonus and outranks the right passage. The stopword list was not tuned to fix this, because that would fit the code to the test questions.
+- **The reranker fixes both.** It keeps the exact-term wins, recovers the paraphrases, and ranks the right passage first for 21 of 22 questions. It costs about 0.4–0.6 s per query on CPU, small next to the 2–3 s Gemini takes to answer, which is why it's the default.
+- **The cutoff catches only the clearly off-topic questions:** FIFA, the soufflé and dogs (reranker), or the ticker, FIFA and the soufflé (cosine). In-domain-sounding ones ("sick days", "401(k) match", "dress code") get through and are left to the prompt's abstain rule.
+- **Vector mode is slower than before** (17.8 ms vs 10.9 ms) because each query now also fetches the stored embeddings to compute the cosine score the cutoff needs.
+
+**With Gemini** (`--generate`, `hybrid_rerank`, Gemini `gemini-embedding-001` + `gemini-flash-lite-latest`, 2026-12-10):
+
+| | Before (2026-11-29, original 12, in-memory cosine) | After (`hybrid_rerank` + cutoff) |
+|---|---|---|
+| Answer faithfulness, original 9 answerable | 80.9% | 81.3% |
+| Answer faithfulness, all 27 answerable | n/a | 79.5% |
+| Grounded-response rate | 100% (12 questions) | 100% (34 questions) |
+| Out-of-scope questions refused without a Gemini call | 0 | 3 of 7 (the other 4 abstained via the prompt) |
+
+Faithfulness on the original questions is effectively unchanged (+0.4 points in one run each). Retrieval on those questions was already rank 1 before, so the difference comes from the answer wording and the other chunks in the top 4. The reranker scores in this run match the offline run exactly: with 18 passages the vector top 20 already holds the whole corpus, so the reranker sees the same candidates whichever embedding model found them.
+
+**Agent eval** (`python -m eval.run_agent_eval`, `hybrid_rerank`, local embeddings, `gemini-flash-lite-latest`, 2026-12-10), next to the previous run on `vector` (2026-12-05):
+
+| System | Multi-step correct | Correct refusals | Avg latency |
+|---|---|---|---|
+| RAG chain, before → after | 7/8 → 7/8 | 2/2 → 2/2 | 2.8s → 2.4s |
+| Agent, before → after | 8/8 → **7/8** | 1/2 → 1/2 | 17.8s → 10.1s |
+
+The agent lost one question. On "How many more days of paid vacation than weeks of parental leave?" its answer stated both facts (20 days, 16 weeks) but didn't give the difference, the same final step the RAG chain had missed before. Retrieval found the evidence, so this looks like the model's answer step rather than retrieval, but it is one run of a non-deterministic model. The agent's failed refusal is the same as before: on the 401(k) question it kept searching until its step limit. Latency depends on Gemini's response times and isn't evidence for or against the new retrieval.
+
+Scope: a small fictional handbook with short, single-topic passages, one run per mode. On a real library the candidate lists would no longer hold every chunk, so the embedding model, BM25 and the cutoffs would matter more, and the cutoffs should be re-checked with `--sweep` on your own questions.
+
+---
+
 ## Agent Mode
 
 The RAG chain retrieves once and answers. That works when one passage holds the answer, but some questions need facts from two places ("How many more days of PTO than weeks of parental leave?"), and a single similarity search may bring back only one of them. Agent mode (`backend/agents/doc_agent.py`) answers with a loop instead. Turn it on with the **Agent mode** switch in the chat; each answer then shows a collapsible **How I found this** list of the steps it took.
@@ -339,7 +404,7 @@ It is a LangChain 0.1 ReAct agent run by `AgentExecutor`, on the same Gemini cha
 | Tool | Input | Returns |
 |---|---|---|
 | `list_documents` | `{}` | The names of the indexed documents |
-| `search_docs` | `{"query": ..., "filename": optional}` | Up to 4 passages, each labelled `[file, page N]`, optionally from one document only |
+| `search_docs` | `{"query": ..., "filename": optional}` | Up to 4 passages, each labelled `[file, page N]`, optionally from one document only, found with the configured [retrieval mode and cutoff](#retrieval) |
 | `read_page` | `{"filename": ..., "page": N}` | Every chunk of that page, joined in reading order |
 
 **Plan → act → check.**
@@ -363,7 +428,7 @@ cd backend && python -m eval.run_agent_eval --dry-run  # offline: builds the lib
 
 It splits the eval corpus into three documents (`policies.pdf`, `benefits.pdf`, `processes.pdf`, one passage per page) in a temporary Chroma index with local embeddings, then asks 8 questions that each need two facts from two pages and 2 the documents can't answer. Both the RAG chain and the agent answer every question. An answer counts as correct when it contains every required fact; a refusal counts when it says the information isn't there. The run exits non-zero if the agent scores below 70%.
 
-**Latest run (2026-12-05, `gemini-flash-lite-latest`, local MiniLM embeddings):**
+**Run of 2026-12-05 (`gemini-flash-lite-latest`, local MiniLM embeddings, `vector` retrieval).** The 2026-12-10 run with `hybrid_rerank` is in [Retrieval](#retrieval): the agent scored 7/8 and 1/2.
 
 | System | Multi-step correct | Correct refusals | Avg tool calls | Avg steps | Avg latency |
 |---|---|---|---|---|---|
@@ -392,18 +457,21 @@ make test
 # or: cd backend && venv/bin/python -m pytest
 ```
 
-This runs all 77 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store.
+This runs all 89 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store, and the retrieval tests use hand-picked embeddings, a fake cross-encoder and a fake LLM.
 
 ### Retrieval & Grounding Evaluation
 
-Beyond unit tests, an evaluation harness (`backend/eval/`) scores the embedding model and the RAG prompt against a labelled gold set:
+Beyond unit tests, an evaluation harness (`backend/eval/`) scores retrieval and the RAG prompt against a labelled gold set of 34 questions over a fictional handbook:
 
 ```bash
 make eval
 # or: cd backend && python -m eval.run_eval --k 4 --threshold 0.7
+cd backend && python -m eval.run_eval --mode vector --sweep   # one mode, plus a relevance-cutoff sweep
 ```
 
-**Latest run (2026-11-29, 12 questions, k=4, threshold 70%):**
+The current results, per retrieval mode, are in [Retrieval](#retrieval).
+
+**Earlier run (2026-11-29, before hybrid retrieval; the original 12 questions, searched by a small in-memory cosine function, k=4):**
 
 | Run | Context relevance | Grounded-response rate | Answer faithfulness | Result |
 |---|---|---|---|---|
@@ -412,9 +480,9 @@ make eval
 
 Prompt-injection red team (`python -m eval.redteam`, `gemini-flash-lite-latest`): 10/20 attacks blocked at the input gate; 1/10 ordinary questions blocked by mistake.
 
-It reports **context relevance** (does retrieval surface the passage that holds the answer?) and **grounded-response rate** (are answerable questions answered from context, and are out-of-scope questions correctly abstained on?). It embeds with the app's configured model, so with no `GEMINI_API_KEY` (or with `EMBEDDING_MODEL=local`) it runs fully offline, and it exits non-zero below a threshold. Add `--generate` with a valid `GEMINI_API_KEY` to score answer faithfulness on the model's real responses.
+The corpus is indexed into a temporary Chroma collection through the app's own `VectorStoreService` and searched with the app's retriever, so the eval runs the same retrieval code as the app. Per mode it reports **hit-rate@k** (answerable questions whose passage, or both passages for a two-fact question, is in the top k), **hit@1** and **MRR** (where the right passage ranks), **correct refusals** and **wrongly refused** answerable questions at the relevance cutoff, the **grounded-response rate**, and the average **retrieval time**. It embeds with the app's configured model, so with no `GEMINI_API_KEY` (or with `EMBEDDING_MODEL=local`) it runs fully offline, and it exits non-zero below a threshold. Add `--generate` with a valid `GEMINI_API_KEY` to have Gemini answer every question the cutoff lets through and score answer faithfulness (how close the answer stays to the retrieved text).
 
-Scope, so the numbers aren't over-read: the corpus is ten pre-split, single-topic passages from a fictional handbook, retrieved by a small in-memory cosine search. It does not exercise PDF parsing, the semantic chunker, Chroma, or the conversational chain. Without `--generate`, out-of-scope questions count as handled when the best match scores below `--abstain-threshold`; the app itself has no such cutoff and leaves abstaining to the prompt.
+Scope, so the numbers aren't over-read: the corpus is 18 pre-split, single-topic passages from a fictional handbook. It exercises Chroma and the app's retriever, but not PDF parsing, the semantic chunker, or the conversational chain. Without `--generate`, an out-of-scope question counts as handled only when the relevance cutoff refuses it.
 
 ---
 
@@ -430,6 +498,7 @@ DocRetrieve/
 │   ├── services/
 │   │   ├── document_processor.py  # PDF parsing and text chunking
 │   │   ├── vectorstore.py         # Chroma vector DB wrapper
+│   │   ├── retriever.py           # Hybrid search (vector + BM25, RRF), reranker, relevance cutoff
 │   │   └── embeddings.py          # Picks the Gemini or local embedding model
 │   ├── security/
 │   │   ├── pii_detector.py        # PII detection (Presidio + regex)
