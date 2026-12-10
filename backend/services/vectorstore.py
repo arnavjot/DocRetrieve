@@ -8,7 +8,8 @@ os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 from langchain_community.vectorstores import Chroma
 from langchain.schema import Document
 from services.embeddings import EMBED_BATCH, load_embeddings
-from services.retriever import HybridRetriever, LangChainRetriever, SearchResult, configured_mode
+from services.retriever import (HybridRetriever, LangChainRetriever, SearchResult,
+                                configured_cutoff, configured_mode)
 
 class VectorStoreService:
     def __init__(self, retrieval_mode: Optional[str] = None):
@@ -22,9 +23,12 @@ class VectorStoreService:
             embedding_function=self.embeddings,
             collection_name=f"documents-{name}"
         )
-        # RETRIEVAL_MODE is read once, like EMBEDDING_MODEL (services/retriever.py).
+        # RETRIEVAL_MODE and RELEVANCE_CUTOFF are read once, like EMBEDDING_MODEL
+        # (services/retriever.py).
         self.retrieval_mode = retrieval_mode or configured_mode()
-        self.retriever = HybridRetriever(self.vectorstore, self.embeddings, mode=self.retrieval_mode)
+        self.relevance_cutoff = configured_cutoff(self.retrieval_mode, self.embedding_model)
+        self.retriever = HybridRetriever(self.vectorstore, self.embeddings,
+                                         mode=self.retrieval_mode, cutoff=self.relevance_cutoff)
 
     def _changed(self) -> None:
         """Chunks were added or removed: the BM25 index rebuilds on the next search."""

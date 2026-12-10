@@ -30,7 +30,8 @@ chunker and the conversational chain.
 
 Usage:
     python -m eval.run_eval [--mode vector|hybrid|hybrid_rerank] [--k 4]
-                            [--threshold 0.7] [--sweep] [--generate] [--pause 4]
+                            [--cutoff default|off|<number>] [--threshold 0.7]
+                            [--sweep] [--generate] [--pause 4]
 
 Exits non-zero when hit-rate or grounded-response rate is below --threshold.
 """
@@ -72,28 +73,28 @@ class Retrieval:
     """One mode's retrieval over the eval index, through the app's HybridRetriever.
     Returns (ids, texts, top_score, refused, seconds)."""
 
-    def __init__(self, vs, mode: str, k: int):
-        from services.retriever import MODES, HybridRetriever
-        if mode not in MODES:
-            raise SystemExit(f"--mode {mode} is not implemented yet")
+    def __init__(self, vs, mode: str, k: int, cutoff="default"):
+        from services.retriever import HybridRetriever, configured_cutoff
         self.k = k
-        self.retriever = HybridRetriever(vs.vectorstore, vs.embeddings, mode=mode)
-        self.cutoff = None
+        # "default": the cutoff the app would use for this mode and embedding model.
+        self.cutoff = configured_cutoff(mode, vs.embedding_model) if cutoff == "default" else cutoff
+        self.retriever = HybridRetriever(vs.vectorstore, vs.embeddings, mode=mode, cutoff=self.cutoff)
 
     def __call__(self, question: str):
         start = time.perf_counter()
         res = self.retriever.search(question, k=self.k)
         elapsed = time.perf_counter() - start
-        return ([d.metadata["eval_id"] for d in res.docs], [d.page_content for d in res.docs],
-                res.best, False, elapsed)
+        # Hit-rate is scored on the ranking before the cutoff; refusals on the cutoff.
+        return ([d.metadata["eval_id"] for d in res.ranked], [d.page_content for d in res.ranked],
+                res.best, res.refused, elapsed)
 
 
-def run(mode="vector", k=4, threshold=0.7, generate=False, pause=0.0, sweep=False):
+def run(mode="vector", k=4, threshold=0.7, generate=False, pause=0.0, sweep=False, cutoff="default"):
     tmp = tempfile.mkdtemp(prefix="eval-index-")
     os.environ["CHROMA_PERSIST_DIRECTORY"] = tmp
     try:
         vs = build_index()
-        retrieve = Retrieval(vs, mode, k)
+        retrieve = Retrieval(vs, mode, k, cutoff)
         gen = _make_generator() if generate else None
         retrieve(ALL[0]["question"])  # warm-up: model loading isn't retrieval time
 
@@ -237,14 +238,18 @@ def main():
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--threshold", type=float, default=0.7)
     ap.add_argument("--sweep", action="store_true", help="print a relevance-cutoff sweep")
+    ap.add_argument("--cutoff", default="default",
+                    help="relevance cutoff: a number, 'off', or 'default' (the app's for this mode)")
     ap.add_argument("--generate", action="store_true",
                     help="score faithfulness on real Gemini answers (needs a valid GEMINI_API_KEY)")
     ap.add_argument("--pause", type=float, default=4.0, help="seconds between Gemini calls with --generate")
     args = ap.parse_args()
 
     mode = args.mode or os.getenv("RETRIEVAL_MODE") or "vector"
+    cutoff = args.cutoff if args.cutoff == "default" else (
+        None if args.cutoff.lower() in ("off", "none") else float(args.cutoff))
     ok, res = run(mode=mode, k=args.k, threshold=args.threshold, generate=args.generate,
-                  pause=args.pause, sweep=args.sweep)
+                  pause=args.pause, sweep=args.sweep, cutoff=cutoff)
     if not ok:
         print(f"FAIL: below threshold {args.threshold:.0%}  "
               f"(hit-rate={res['hit_rate']:.0%}, grounded={res['grounded']:.0%})")

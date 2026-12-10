@@ -393,6 +393,7 @@ async def health_check():
             "rag_agent": "operational",
             "vector_store": "operational",
             "embedding_model": vectorstore_service.embedding_model,
+            "retrieval_mode": vectorstore_service.retrieval_mode,
             "security": "operational"
         }
     }

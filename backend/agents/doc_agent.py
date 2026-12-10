@@ -35,7 +35,7 @@ from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda, R
 
 # Importing rag_agent also applies its retry patch to langchain-google-genai,
 # so quota errors fail fast here too instead of retrying ten times.
-from agents.rag_agent import CHAT_MODEL, message_text
+from agents.rag_agent import CHAT_MODEL, NOT_FOUND, message_text
 from agents.prompt_templates import AGENT_PROMPT_TEMPLATE, DOCUMENT_TEMPLATE
 from services.vectorstore import VectorStoreService
 
@@ -47,7 +47,6 @@ SEARCH_K = 4
 CHUNK_CHARS = 1000      # per chunk in a search_docs Observation: whole chunks (document_processor.MAX_CHUNK_CHARS)
 PAGE_CHARS = 5000       # per read_page Observation: a whole page of chunks
 
-NOT_FOUND = "I couldn't find this in the documents."
 STOPPED = ("I stopped before finishing: the agent reached its limit of "
            f"{MAX_ITERATIONS} steps or {MAX_EXECUTION_SECONDS} seconds without a final answer. "
            "Try asking a narrower question, or ask it in parts.")
@@ -122,12 +121,17 @@ class DocTools:
     def search_docs(self, query: str, filename: Optional[str] = None) -> str:
         if not query.strip():
             return 'search_docs needs a query, e.g. {"query": "parental leave"}.'
-        kwargs: Dict[str, Any] = {"k": SEARCH_K}
+        where = None
         if filename:
             if (msg := self._unknown(filename)):
                 return msg
-            kwargs["filter"] = {"source": filename}
-        docs = self.vs.vectorstore.similarity_search(query, **kwargs)
+            where = {"source": filename}
+        if hasattr(self.vs, "search"):
+            # The app's retriever: RETRIEVAL_MODE and the relevance cutoff, as in the RAG chain.
+            docs = self.vs.search(query, k=SEARCH_K, filter=where).docs
+        else:
+            # A store without it (e.g. a bare Chroma wrapper): plain similarity search.
+            docs = self.vs.vectorstore.similarity_search(query, k=SEARCH_K, **({"filter": where} if where else {}))
         self._record(docs)
         return "\n\n".join(_label(d) for d in docs) if docs else "No matching passages."
 

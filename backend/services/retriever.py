@@ -1,4 +1,5 @@
-"""Hybrid retrieval: vector search + BM25 keyword search, fused by reciprocal rank fusion.
+"""Hybrid retrieval: vector search + BM25 keyword search, fused by reciprocal
+rank fusion, optionally reranked by a cross-encoder, with a relevance cutoff.
 
 Modes (RETRIEVAL_MODE, read once at startup):
 
@@ -8,6 +9,13 @@ Modes (RETRIEVAL_MODE, read once at startup):
                  over the lists a chunk appears in. Vectors match meaning;
                  BM25 matches exact words, so a policy code like "POL-305" or a
                  form name, which embeddings blur, still ranks.
+  hybrid_rerank  hybrid, then a cross-encoder reads (question, chunk) pairs for
+                 the fused top 20 and the best k are kept. Slower, but it scores
+                 relevance directly instead of comparing two separate vectors.
+
+Relevance cutoff: when the best chunk scores below the cutoff (the reranker's
+score in hybrid_rerank; the best cosine similarity otherwise) the search returns
+nothing, and the RAG chain answers NOT_FOUND without calling the LLM.
 
 Keeping BM25 in sync: Chroma is the single source of truth. The BM25 index is
 built in memory from the chunks stored in Chroma, on the first search, and
@@ -30,10 +38,25 @@ from rank_bm25 import BM25Okapi
 
 logger = logging.getLogger(__name__)
 
-MODES = ("vector", "hybrid")
-DEFAULT_MODE = "vector"
-CANDIDATES = 20         # from each of vector and BM25
+MODES = ("vector", "hybrid", "hybrid_rerank")
+# hybrid_rerank won the extended eval (best hit@1 and MRR, same hit@4 and
+# refusals as vector, with a much wider cutoff margin); README, "Retrieval".
+DEFAULT_MODE = "hybrid_rerank"
+CANDIDATES = 20         # from each of vector and BM25, and what the reranker reads
 RRF_K = 60
+RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+# Default cutoffs per mode, chosen from eval/run_eval.py --sweep (see README,
+# "Retrieval"): the highest cutoff that refuses no answerable eval question,
+# at the midpoint of the gap between the lowest-scoring answerable question and
+# the highest-scoring out-of-scope one below it. A wrongly refused answer is a
+# hard failure; an out-of-scope question that passes still meets the prompt's
+# own abstain rule. Cosine cutoffs were tuned on the local MiniLM embeddings
+# only: Gemini's similarities sit on a different scale, so with Gemini
+# embeddings the cosine cutoff is off unless RELEVANCE_CUTOFF sets one. The
+# reranker's score (a logit) doesn't depend on the embedding model.
+DEFAULT_CUTOFFS: Dict[str, Optional[float]] = {"vector": 0.215, "hybrid": 0.215, "hybrid_rerank": -10.27}
+LOCAL_ONLY_CUTOFF_MODES = ("vector", "hybrid")
 
 _STOPWORDS = frozenset(
     "a an and are as at be by can do does for from has have how i if in is it its me my "
@@ -90,21 +113,40 @@ class BM25Index:
         return [(self.ids[i], float(scores[i])) for i in ranked[:n]]
 
 
+_cross_encoder: Any = None
+_cross_encoder_lock = threading.Lock()
+
+
+def load_cross_encoder() -> Any:
+    """The cross-encoder, loaded once per process on first use."""
+    global _cross_encoder
+    with _cross_encoder_lock:
+        if _cross_encoder is None:
+            from sentence_transformers import CrossEncoder
+            _cross_encoder = CrossEncoder(RERANK_MODEL, max_length=512, device="cpu")
+    return _cross_encoder
+
+
 @dataclass
 class SearchResult:
-    docs: List[Document]
-    scores: List[float] = field(default_factory=list)     # cosine (vector) or RRF (hybrid)
-    best: float = 0.0                    # the best chunk's cosine similarity
+    docs: List[Document]                 # what the caller gets (empty when refused)
+    ranked: List[Document] = field(default_factory=list)  # top k before the cutoff
+    scores: List[float] = field(default_factory=list)     # one per ranked doc (meaning depends on mode)
+    best: float = 0.0                    # the score the cutoff compares
+    refused: bool = False
 
 
 class HybridRetriever:
     """Retrieves chunks from a LangChain Chroma store in one of MODES."""
 
-    def __init__(self, vectorstore: Any, embeddings: Any, mode: Optional[str] = None):
+    def __init__(self, vectorstore: Any, embeddings: Any, mode: Optional[str] = None,
+                 cutoff: Optional[float] = None, reranker: Any = None):
         mode = mode or DEFAULT_MODE
         if mode not in MODES:
             raise ValueError(f"RETRIEVAL_MODE must be one of {', '.join(MODES)}, not {mode!r}")
         self.vectorstore, self.embeddings, self.mode = vectorstore, embeddings, mode
+        self.cutoff = cutoff
+        self._reranker = reranker
         self._bm25: Optional[BM25Index] = None
         self._bm25_count = -1
         self._lock = threading.Lock()
@@ -140,6 +182,10 @@ class HybridRetriever:
                 for i, text, meta, emb in zip(got["ids"][0], got["documents"][0],
                                               got["metadatas"][0], got["embeddings"][0])]
 
+    def _rerank(self, query: str, docs: List[Document]) -> List[float]:
+        model = self._reranker or load_cross_encoder()
+        return [float(s) for s in model.predict([(query, d.page_content) for d in docs])]
+
     def search(self, query: str, k: int = 4, filter: Optional[Dict] = None) -> SearchResult:
         vec = self._vector(query, k if self.mode == "vector" else CANDIDATES, filter)
         best_cosine = vec[0][2] if vec else 0.0
@@ -157,19 +203,43 @@ class HybridRetriever:
                     pos = index.ids.index(i)
                     by_id[i] = Document(page_content=index.texts[pos], metadata=dict(index.metadatas[pos]))
             fused = rrf([[i for i, _, _ in vec], [i for i, _ in keyword]])[:CANDIDATES]
-            ranked = [by_id[i] for i, _ in fused[:k]]
-            scores = [s for _, s in fused[:k]]
-            best = best_cosine
-        return SearchResult(docs=ranked, scores=scores, best=best)
+            if self.mode == "hybrid":
+                ranked = [by_id[i] for i, _ in fused[:k]]
+                scores = [s for _, s in fused[:k]]
+                best = best_cosine
+            else:
+                candidates = [by_id[i] for i, _ in fused]
+                rerank_scores = self._rerank(query, candidates) if candidates else []
+                order = sorted(range(len(candidates)), key=lambda j: -rerank_scores[j])[:k]
+                ranked = [candidates[j] for j in order]
+                scores = [rerank_scores[j] for j in order]
+                best = scores[0] if scores else 0.0
+
+        refused = not ranked or (self.cutoff is not None and best < self.cutoff)
+        return SearchResult(docs=[] if refused else ranked, ranked=ranked, scores=scores,
+                            best=best, refused=refused)
 
 
 def configured_mode() -> str:
     return os.getenv("RETRIEVAL_MODE") or DEFAULT_MODE
 
 
+def configured_cutoff(mode: str, embedding_model: str) -> Optional[float]:
+    """RELEVANCE_CUTOFF if set ("off" disables it), else the mode's default;
+    cosine defaults apply only to the local embedding model they were tuned on."""
+    raw = os.getenv("RELEVANCE_CUTOFF")
+    if raw:
+        return None if raw.strip().lower() in ("off", "none") else float(raw)
+    from services.embeddings import LOCAL_MODEL
+    if mode in LOCAL_ONLY_CUTOFF_MODES and embedding_model != LOCAL_MODEL:
+        return None
+    return DEFAULT_CUTOFFS.get(mode)
+
 
 class LangChainRetriever(BaseRetriever):
-    """HybridRetriever behind LangChain's retriever interface, for the RAG chain."""
+    """HybridRetriever behind LangChain's retriever interface, for the RAG chain.
+    It returns no documents when the cutoff refuses, so the chain can answer
+    NOT_FOUND without calling the LLM (response_if_no_docs_found)."""
     hybrid: Any
     k: int = 4
 

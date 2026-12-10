@@ -35,6 +35,10 @@ logger = logging.getLogger(__name__)
 # in 1-2s. Answering from retrieved context doesn't need the larger model.
 CHAT_MODEL = "gemini-flash-lite-latest"
 
+# The answer when retrieval returns nothing: the relevance cutoff refused the
+# question, or the library is empty. Returned without calling the LLM.
+NOT_FOUND = "I couldn't find this in the documents."
+
 
 def message_text(content) -> str:
     """A model reply's content as one string.
@@ -74,7 +78,9 @@ class RAGAgent:
                 "document_prompt": PromptTemplate.from_template(DOCUMENT_TEMPLATE),
             },
             condense_question_prompt=PromptTemplate.from_template(CONDENSE_QUESTION_TEMPLATE),
-            return_source_documents=True
+            return_source_documents=True,
+            # No chunks passed the relevance cutoff: answer without the LLM.
+            response_if_no_docs_found=NOT_FOUND,
         )
     
     def query(self, question: str, conversation_history: Optional[List[Dict]] = None) -> Dict:
