@@ -210,9 +210,10 @@ All configuration is managed via environment variables. Copy `.env.example` to `
 |---|---|---|
 | `GEMINI_API_KEY` | *(required)* | Your Google Gemini API key |
 | `EMBEDDING_MODEL` | Gemini `models/gemini-embedding-001` if `GEMINI_API_KEY` is set, otherwise `local` | `local` for the offline sentence-transformers model, or a Gemini embedding model name. Read once at startup (the answer-generating model is `CHAT_MODEL` in `rag_agent.py`) |
+| `LOCAL_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | The sentence-transformers model `EMBEDDING_MODEL=local` runs. `BAAI/bge-small-en-v1.5`, `intfloat/e5-small-v2` (given its `query: ` / `passage: ` prefixes) and `thenlper/gte-small` were compared and have their own cosine cutoffs ([Choosing the local embedding model](#choosing-the-local-embedding-model)). Each model gets its own index. The semantic chunker always uses MiniLM |
 | `CHROMA_PERSIST_DIRECTORY` | `./data/vectorstore` | Path to persist the Chroma vector DB (relative to `backend/`) |
 | `RETRIEVAL_MODE` | `hybrid_rerank` | `vector`, `hybrid` or `hybrid_rerank` ([Retrieval](#retrieval)). Read once at startup; `GET /api/health` reports it |
-| `RELEVANCE_CUTOFF` | per mode | Refuse when the best chunk scores below this: a cross-encoder logit in `hybrid_rerank` (default `-10.27`), a cosine similarity otherwise (default `0.215`, local embeddings only). `off` disables it |
+| `RELEVANCE_CUTOFF` | per mode | Refuse when the best chunk scores below this: a cross-encoder logit in `hybrid_rerank` (default `-10.27`), a cosine similarity otherwise (default `0.215` for MiniLM, each compared local model its own, off with Gemini). `off` disables it |
 | `ANONYMIZED_TELEMETRY` | `False` | Chroma anonymized telemetry (off unless set to `True`) |
 
 **Choosing the embedding model.** The embedding model is fixed for the life of the process, because vectors from different models can't share an index (Gemini's are 3072-dimensional, the local model's 384). Each model gets its own Chroma collection (`documents-<model>`), and at startup the app reconciles that collection with the PDFs in `backend/data/documents`: files it hasn't indexed yet are embedded, and chunks of files deleted since are dropped. Switching models is therefore just a restart; the first start on a model embeds your existing library once. `GET /api/health` reports which model is active.
@@ -342,7 +343,7 @@ All security incidents are appended to `backend/data/logs/security_log.jsonl`, o
 | `hybrid` | Chroma top 20 + **BM25** keyword top 20, merged by **reciprocal rank fusion** (score = Σ 1/(60 + rank) over the lists a chunk is in) | Matches exact words: embedding models blur codes like `POL-305` or `HR-22`, and BM25 doesn't. RRF merges the lists by rank, so their different score scales don't matter |
 | `hybrid_rerank` (default) | `hybrid`, then a **cross-encoder** (`cross-encoder/ms-marco-MiniLM-L-6-v2`) scores each of the fused top 20 against the question and keeps the best 4 | A cross-encoder reads the question and the chunk together, so it judges relevance directly instead of comparing two separate vectors. Too slow for a whole library, fine for 20 candidates |
 
-**Relevance cutoff.** If the best chunk scores below a cutoff, retrieval returns nothing and the RAG chain answers "I couldn't find this in the documents." **without calling Gemini** (LangChain's `response_if_no_docs_found`). In the agent, `search_docs` returns "No matching passages." In `hybrid_rerank` the cutoff applies to the cross-encoder's score, a logit (default `-10.27`). In the other modes it applies to the best cosine similarity (default `0.215`). The cosine cutoff was tuned on the local MiniLM embeddings, and Gemini's similarities sit on a different scale, so with Gemini embeddings it's off unless `RELEVANCE_CUTOFF` sets one.
+**Relevance cutoff.** If the best chunk scores below a cutoff, retrieval returns nothing and the RAG chain answers "I couldn't find this in the documents." **without calling Gemini** (LangChain's `response_if_no_docs_found`). In the agent, `search_docs` returns "No matching passages." In `hybrid_rerank` the cutoff applies to the cross-encoder's score, a logit (default `-10.27`). In the other modes it applies to the best cosine similarity (default `0.215`). Each embedding model puts its similarities on its own scale: the cosine cutoff was tuned on the local MiniLM embeddings, the other compared local models have their own (below), and with Gemini embeddings it's off unless `RELEVANCE_CUTOFF` sets one.
 
 **How the cutoffs were chosen.** `python -m eval.run_eval --mode <mode> --sweep` lists, for each candidate cutoff, how many out-of-scope questions it refuses and how many answerable ones it wrongly refuses. Neither score separates the two groups cleanly. A paraphrased answerable question ("How many therapy appointments are covered?") gets a reranker score of −9.60, below an out-of-scope one ("stock ticker", −9.42), and "How many paid sick days do employees get?" (out of scope) scores higher than five answerable questions. Wrongly refusing a question the documents *can* answer is the worse mistake, because an out-of-scope question that gets through still meets the prompt's own rule to abstain. So each cutoff is the highest one that refuses no answerable eval question, set at the midpoint of the gap: between −10.94 and −9.60 for the reranker (≈0.67 margin each side), and between 0.21 and 0.22 for cosine (a 0.005 margin, which is fragile).
 
@@ -390,6 +391,25 @@ Faithfulness on the original questions is effectively unchanged (+0.4 points in 
 The agent lost one question. On "How many more days of paid vacation than weeks of parental leave?" its answer stated both facts (20 days, 16 weeks) but didn't give the difference, the same final step the RAG chain had missed before. Retrieval found the evidence, so this looks like the model's answer step rather than retrieval, but it is one run of a non-deterministic model. The agent's failed refusal is the same as before: on the 401(k) question it kept searching until its step limit. Latency depends on Gemini's response times and isn't evidence for or against the new retrieval.
 
 Scope: a small fictional handbook with short, single-topic passages, one run per mode. On a real library the candidate lists would no longer hold every chunk, so the embedding model, BM25 and the cutoffs would matter more, and the cutoffs should be re-checked with `--sweep` on your own questions.
+
+### Choosing the local embedding model
+
+`LOCAL_EMBEDDING_MODEL` picks the local model. Three newer small models (all 384-dimensional, all on CPU) were compared with the default on 2026-12-10, with the same 34 questions, k = 4, chunking and retrieval code: `EMBEDDING_MODEL=local LOCAL_EMBEDDING_MODEL=<model> python -m eval.run_eval --mode <mode>`. e5 was given its `query: ` / `passage: ` prefixes; bge-small-en-v1.5 and gte-small were used without one. Indexing time is embedding and storing the 18 passages, with model loading excluded.
+
+Each model's cosine cutoff was re-derived with the same rule as MiniLM's (`--mode vector --cutoff off --sweep`: the highest cutoff that refuses no answerable question, at the midpoint of the gap), because each model's similarities sit on a different scale.
+
+| Model | Mode | hit-rate@4 | hit@1 | MRR | Refusals (OOS) | Wrongly refused | Retrieval time | Indexing time |
+|---|---|---|---|---|---|---|---|---|
+| `all-MiniLM-L6-v2` (default) | `vector`, cutoff 0.215 | 27/27 | 18/22 | 0.818 | 3/7 | 0/27 | 11.4 ms | 192.0 ms |
+| `bge-small-en-v1.5` | `vector`, cutoff 0.585 | 26/27 | 21/22 | 0.861 | 3/7 | 0/27 | 18.8 ms | 387.6 ms |
+| `e5-small-v2` | `vector`, cutoff 0.805 | 27/27 | 21/22 | 0.883 | 3/7 | 0/27 | 20.7 ms | 401.7 ms |
+| `gte-small` | `vector`, cutoff 0.815 | 26/27 | 22/22 | 0.889 | 4/7 | 0/27 | 18.8 ms | 368.3 ms |
+| `all-MiniLM-L6-v2` (default) | `hybrid_rerank` | 27/27 | 21/22 | 0.889 | 3/7 | 0/27 | 230.7 ms | 210.5 ms |
+| `bge-small-en-v1.5` | `hybrid_rerank` | 27/27 | 21/22 | 0.889 | 3/7 | 0/27 | 226.8 ms | 399.3 ms |
+| `e5-small-v2` | `hybrid_rerank` | 27/27 | 21/22 | 0.889 | 3/7 | 0/27 | 234.4 ms | 416.1 ms |
+| `gte-small` | `hybrid_rerank` | 27/27 | 21/22 | 0.889 | 3/7 | 0/27 | 269.4 ms | 394.6 ms |
+
+**Decision: MiniLM stays the default.** The rule was to switch only if a model improved hit@1 or MRR in `hybrid_rerank`, the app's default mode, without more wrong refusals or a big slowdown. None did: all four score the same there. That's expected on this corpus. The reranker re-scores the top 20 candidates, and 18 passages fit in 20, so it sees every passage whichever embedding model found them, and its cutoff doesn't depend on the embedding model either. The newer models are better at plain vector ranking (hit@1 21–22/22 against MiniLM's 18/22), but bge and gte each lost one two-passage question from the top 4, and all three take about twice as long to index. They're worth re-testing on a library larger than the reranker's 20 candidates, where the embedding model decides which chunks the reranker gets to see. The semantic chunker kept MiniLM throughout and wasn't measured with the other models.
 
 ---
 
@@ -457,7 +477,7 @@ make test
 # or: cd backend && venv/bin/python -m pytest
 ```
 
-This runs all 89 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store, and the retrieval tests use hand-picked embeddings, a fake cross-encoder and a fake LLM.
+This runs all 91 tests under `backend/tests/`, the same command CI runs. They are offline: the agent tests use a scripted fake LLM and an in-memory store, and the retrieval tests use hand-picked embeddings, a fake cross-encoder and a fake LLM.
 
 ### Retrieval & Grounding Evaluation
 
